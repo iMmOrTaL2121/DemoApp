@@ -1,4 +1,5 @@
 import { env } from '../config/env';
+import type { Movie } from '../types/movie';
 
 export function formatReleaseDate(dateStr: string): string {
   if (!dateStr) {
@@ -39,6 +40,25 @@ export function getImageUrl(
     return null;
   }
   return `${env.tmdbImageBaseUrl}/${size}${path}`;
+}
+
+export function getMoviePosterUrl(
+  movie: Pick<Movie, 'posterPath' | 'posterUrlOverride'>,
+  highQuality: boolean,
+): string | null {
+  if (movie.posterUrlOverride) {
+    return movie.posterUrlOverride;
+  }
+  return getImageUrl(movie.posterPath, highQuality ? 'w500' : 'w342');
+}
+
+export function getMovieBackdropUrl(
+  movie: Pick<Movie, 'backdropPath' | 'posterPath' | 'backdropUrlOverride' | 'posterUrlOverride'>,
+): string | null {
+  if (movie.backdropUrlOverride) {
+    return movie.backdropUrlOverride;
+  }
+  return getImageUrl(movie.backdropPath ?? movie.posterPath, 'w780') ?? movie.posterUrlOverride ?? null;
 }
 
 export function buildAvatarDataUri(name: string): string {

@@ -1,6 +1,7 @@
 import { createContext, useCallback, useContext, useEffect, useMemo, useState } from 'react';
 import type { ReactNode } from 'react';
 import { Capacitor } from '@capacitor/core';
+import { App } from '@capacitor/app';
 import { StatusBar, Style } from '@capacitor/status-bar';
 import { DEFAULT_SETTINGS, settingsService } from '../services/settingsService';
 import type { AppSettings, ThemePreference } from '../types/user';
@@ -64,11 +65,32 @@ export function SettingsProvider({ children }: { children: ReactNode }) {
       metaTheme.setAttribute('content', resolvedTheme === 'dark' ? '#0b1120' : '#f5f7fb');
     }
 
-    if (Capacitor.isNativePlatform()) {
+    const applyNativeBars = () => {
+      if (!Capacitor.isNativePlatform()) {
+        return;
+      }
+      StatusBar.setOverlaysWebView({ overlay: true }).catch(() => {});
       StatusBar.setStyle({
         style: resolvedTheme === 'dark' ? Style.Dark : Style.Light,
       }).catch(() => {});
+    };
+
+    applyNativeBars();
+
+    if (!Capacitor.isNativePlatform()) {
+      return;
     }
+
+    const listenerPromise = App.addListener('appStateChange', ({ isActive }) => {
+      if (isActive) {
+        setSystemTheme(getSystemTheme());
+        applyNativeBars();
+      }
+    });
+
+    return () => {
+      listenerPromise.then((handle) => handle.remove()).catch(() => {});
+    };
   }, [resolvedTheme]);
 
   const updateSettings = useCallback((updater: (prev: AppSettings) => AppSettings) => {

@@ -1,5 +1,12 @@
 import { env } from '../config/env';
-import type { Genre, Movie, MovieDetails, MovieFeedType } from '../types/movie';
+import { getMockMovieDetails, getMockMoviesPage } from '../data/mockMovies';
+import type {
+  Genre,
+  Movie,
+  MovieDetails,
+  MovieFeedType,
+  PaginatedMoviesResult,
+} from '../types/movie';
 import { fetchJson } from './httpClient';
 
 interface TmdbMovieDto {
@@ -20,6 +27,8 @@ interface TmdbMovieDto {
 }
 
 interface TmdbPagedResponse {
+  page: number;
+  total_pages: number;
   results: TmdbMovieDto[];
 }
 
@@ -27,18 +36,38 @@ interface TmdbGenresResponse {
   genres: Genre[];
 }
 
-let cachedGenresMap: Map<number, string> | null = null;
+interface CacheEntry<T> {
+  value: T;
+  expiresAt: number;
+}
+
+const CACHE_TTL_MS = 5 * 60 * 1000;
+
+const feedPageCache = new Map<string, CacheEntry<PaginatedMoviesResult>>();
+const movieDetailsCache = new Map<number, CacheEntry<MovieDetails>>();
+let genresCache: CacheEntry<Map<number, string>> | null = null;
+
+function getCached<T>(entry: CacheEntry<T> | undefined | null): T | null {
+  if (!entry) {
+    return null;
+  }
+  if (Date.now() > entry.expiresAt) {
+    return null;
+  }
+  return entry.value;
+}
+
+function buildCacheEntry<T>(value: T): CacheEntry<T> {
+  return {
+    value,
+    expiresAt: Date.now() + CACHE_TTL_MS,
+  };
+}
 
 function buildTmdbRequest(
   path: string,
   params: Record<string, string> = {},
 ): { url: string; headers: HeadersInit } {
-  if (!env.hasTmdbCredentials) {
-    throw new Error(
-      'Missing TMDB API credentials. Add VITE_TMDB_ACCESS_TOKEN or VITE_TMDB_API_KEY in a local .env file (see .env.example).',
-    );
-  }
-
   const url = new URL(`${env.tmdbBaseUrl}${path}`);
   const headers: Record<string, string> = {
     Accept: 'application/json',
@@ -85,39 +114,117 @@ function mapMovieDto(dto: TmdbMovieDto, genresMap?: Map<number, string>): Movie 
 }
 
 export const movieService = {
-  async getGenresMap(signal?: AbortSignal): Promise<Map<number, string>> {
-    if (cachedGenresMap) {
-      return cachedGenresMap;
-    }
-    const { url, headers } = buildTmdbRequest('/genre/movie/list', { language: 'en-US' });
-    const data = await fetchJson<TmdbGenresResponse>(url, { headers, signal });
-    cachedGenresMap = new Map(data.genres.map((g) => [g.id, g.name]));
-    return cachedGenresMap;
+  isUsingMockFallback(): boolean {
+    return !env.hasTmdbCredentials;
   },
 
-  async getMovies(feed: MovieFeedType, signal?: AbortSignal): Promise<Movie[]> {
+  invalidateFeedCache(feed?: MovieFeedType): void {
+    if (!feed) {
+      feedPageCache.clear();
+      return;
+    }
+    for (const key of feedPageCache.keys()) {
+      if (key.startsWith(`${feed}:`)) {
+        feedPageCache.delete(key);
+      }
+    }
+  },
+
+  async getGenresMap(signal?: AbortSignal): Promise<Map<number, string>> {
+    const cached = getCached(genresCache);
+    if (cached) {
+      return cached;
+    }
+
+    if (!env.hasTmdbCredentials) {
+      return new Map<number, string>();
+    }
+
+    const { url, headers } = buildTmdbRequest('/genre/movie/list', { language: 'en-US' });
+    const data = await fetchJson<TmdbGenresResponse>(url, { headers, signal });
+    const map = new Map(data.genres.map((g) => [g.id, g.name]));
+    genresCache = buildCacheEntry(map);
+    return map;
+  },
+
+  async getMovies(
+    feed: MovieFeedType,
+    page = 1,
+    options?: { signal?: AbortSignal; forceRefresh?: boolean },
+  ): Promise<PaginatedMoviesResult> {
+    const cacheKey = `${feed}:${page}`;
+
+    if (options?.forceRefresh && page === 1) {
+      this.invalidateFeedCache(feed);
+    }
+
+    if (!options?.forceRefresh) {
+      const cached = getCached(feedPageCache.get(cacheKey));
+      if (cached) {
+        return cached;
+      }
+    }
+
+    if (!env.hasTmdbCredentials) {
+      const mockPage = getMockMoviesPage(feed, page);
+      const result: PaginatedMoviesResult = {
+        ...mockPage,
+        source: 'mock',
+      };
+      feedPageCache.set(cacheKey, buildCacheEntry(result));
+      return result;
+    }
+
     const endpoint = feed === 'trending' ? '/trending/movie/week' : '/movie/popular';
-    const { url, headers } = buildTmdbRequest(endpoint, { language: 'en-US', page: '1' });
+    const { url, headers } = buildTmdbRequest(endpoint, {
+      language: 'en-US',
+      page: String(page),
+    });
 
     const [moviesResponse, genresMap] = await Promise.all([
-      fetchJson<TmdbPagedResponse>(url, { headers, signal }),
-      this.getGenresMap(signal).catch(() => new Map<number, string>()),
+      fetchJson<TmdbPagedResponse>(url, { headers, signal: options?.signal }),
+      this.getGenresMap(options?.signal).catch(() => new Map<number, string>()),
     ]);
 
-    return moviesResponse.results.map((dto) => mapMovieDto(dto, genresMap));
+    const result: PaginatedMoviesResult = {
+      movies: moviesResponse.results.map((dto) => mapMovieDto(dto, genresMap)),
+      page: moviesResponse.page || page,
+      totalPages: Math.min(moviesResponse.total_pages || 1, 500),
+      source: 'tmdb',
+    };
+
+    feedPageCache.set(cacheKey, buildCacheEntry(result));
+    return result;
   },
 
   async getMovieDetails(movieId: number, signal?: AbortSignal): Promise<MovieDetails> {
+    const cached = getCached(movieDetailsCache.get(movieId));
+    if (cached) {
+      return cached;
+    }
+
+    if (!env.hasTmdbCredentials) {
+      const mockDetails = getMockMovieDetails(movieId);
+      if (!mockDetails) {
+        throw new Error('Movie details not found in demo catalog.');
+      }
+      movieDetailsCache.set(movieId, buildCacheEntry(mockDetails));
+      return mockDetails;
+    }
+
     const { url, headers } = buildTmdbRequest(`/movie/${movieId}`, { language: 'en-US' });
     const dto = await fetchJson<TmdbMovieDto>(url, { headers, signal });
     const base = mapMovieDto(dto);
 
-    return {
+    const details: MovieDetails = {
       ...base,
       genres: dto.genres ?? base.genres ?? [],
       runtime: dto.runtime ?? null,
       tagline: dto.tagline?.trim() ?? '',
       status: dto.status ?? '',
     };
+
+    movieDetailsCache.set(movieId, buildCacheEntry(details));
+    return details;
   },
 };
